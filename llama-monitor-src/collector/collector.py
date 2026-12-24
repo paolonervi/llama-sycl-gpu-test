@@ -401,166 +401,169 @@ def _filter_clauses(fi, fm):
     return sql, params
 
 
-def _summary_for_range(conn, since, until=None, fi=None, fm=None) -> list:
-    """Totals per instance+model for a time window.
-
-    Uses MAX(counter) - first(counter) within the window so that values
-    reflect activity *during* the window (reset-safe: if the counter ever
-    dropped, MAX overestimates — acceptable, and consistent with v1).
-
-    Returns list of dicts, one per (instance, model) with live status from
-    the latest snapshot.
-    """
-    where = "ts_epoch >= ?"
-    params = [since]
-    if until is not None:
-        where += " AND ts_epoch <= ?"
-        params.append(until)
+def _counter_deltas_for_range(conn, since, until=None, fi=None, fm=None):
+    """Return reset-safe deltas for all cumulative counters in a time window."""
+    counter_columns = (
+        "prompt_tokens_total",
+        "predicted_tokens_total",
+        "prompt_seconds_total",
+        "tokens_predicted_seconds_total",
+        "n_decode_total",
+    )
+    gauge_columns = (
+        "prompt_tokens_seconds",
+        "predicted_tokens_seconds",
+        "requests_processing",
+        "requests_deferred",
+    )
+    columns = ", ".join(counter_columns + gauge_columns)
     fsql, fparams = _filter_clauses(fi, fm)
-    params = params + fparams
 
-    cur = conn.execute(f"""
-        SELECT instance, model,
-               MAX(prompt_tokens_total), MAX(predicted_tokens_total),
-               MAX(prompt_seconds_total), MAX(tokens_predicted_seconds_total),
-               MAX(n_decode_total)
+    baseline_rows = []
+    if since > 0:
+        baseline_rows = conn.execute(f"""
+            WITH latest AS (
+                SELECT instance, model, MAX(ts_epoch) AS ts
+                FROM snapshots
+                WHERE ts_epoch < ?{fsql}
+                GROUP BY instance, model
+            )
+            SELECT s.id, s.ts_epoch, s.instance, s.model, {", ".join("s." + c for c in counter_columns + gauge_columns)}
+            FROM latest l
+            JOIN snapshots s
+              ON s.instance = l.instance AND s.model = l.model AND s.ts_epoch = l.ts
+            WHERE s.id = (
+                SELECT MAX(n.id) FROM snapshots n
+                WHERE n.instance = l.instance AND n.model = l.model AND n.ts_epoch = l.ts
+            )
+        """, [since] + fparams).fetchall()
+
+    range_where = "ts_epoch >= ?"
+    range_params = [since]
+    if until is not None:
+        range_where += " AND ts_epoch < ?"
+        range_params.append(until)
+    range_rows = conn.execute(f"""
+        SELECT id, ts_epoch, instance, model, {columns}
         FROM snapshots
-        WHERE {where}{fsql}
-        GROUP BY instance, model
-        HAVING MAX(prompt_tokens_total) > 0 OR MAX(predicted_tokens_total) > 0
-    """, params)
-    peak_rows = cur.fetchall()
+        WHERE {range_where}{fsql}
+        ORDER BY ts_epoch, id
+    """, range_params + fparams).fetchall()
 
-    cur2 = conn.execute(f"""
-        SELECT instance, model,
-               MIN(prompt_tokens_total), MIN(predicted_tokens_total),
-               MIN(prompt_seconds_total), MIN(tokens_predicted_seconds_total)
-        FROM snapshots
-        WHERE {where}{fsql}
-        GROUP BY instance, model
-    """, params)
-    first_map = {(r[0], r[1]): (r[2], r[3], r[4], r[5]) for r in cur2.fetchall()}
+    combined = [(r, False) for r in baseline_rows] + [(r, True) for r in range_rows]
+    combined.sort(key=lambda item: (item[0][2], item[0][3], item[0][1], item[0][0]))
 
-    # Latest snapshot in window for live gauges
-    cur3 = conn.execute(f"""
-        SELECT instance, model,
-               prompt_tokens_seconds, predicted_tokens_seconds,
-               requests_processing, requests_deferred, ts_epoch
-        FROM snapshots s
-        WHERE ts_epoch >= ?{fsql}
-          AND (s.instance, s.model, s.ts_epoch) IN (
-              SELECT instance, model, MAX(ts_epoch) FROM snapshots
-              WHERE ts_epoch >= ?{fsql} GROUP BY instance, model
-          )
-    """, [since] + fparams + [since] + fparams)
-    latest_map = {}
-    for r in cur3.fetchall():
-        latest_map[(r[0], r[1])] = {
-            "prompt_tps": round(r[2] or 0, 2),
-            "predicted_tps": round(r[3] or 0, 2),
-            "processing": r[4] or 0,
-            "deferred": r[5] or 0,
-            "last_seen": r[6],
+    totals = {}
+    maxima = {}
+    processed = []
+    previous = {}
+    for row, in_range in combined:
+        snapshot_id, ts_epoch, instance, model = row[:4]
+        key = (instance, model)
+        values = {
+            name: max(0.0, float(value or 0))
+            for name, value in zip(counter_columns, row[4:9])
         }
+        gauges = dict(zip(gauge_columns, row[9:13]))
 
-    out = []
-    for r in peak_rows:
-        instance, model, mp, cp, mpt, cpt, decodes = r
-        fp, fc, fpt, fcpt = first_map.get((instance, model), (0, 0, 0.0, 0.0))
-        prompt_tokens = max(0, mp - fp)
-        predicted_tokens = max(0, cp - fc)
-        prompt_time = max(0.0, (mpt or 0) - (fpt or 0))
-        pred_time = max(0.0, (cpt or 0) - (fcpt or 0))
-        # Reset guard: if time deltas look negative-ish, fall back to raw MAX
-        if prompt_time < 0:
-            prompt_time = mpt or 0
-        if pred_time < 0:
-            pred_time = cpt or 0
-        live = latest_map.get((instance, model), {})
-        out.append({
+        if key not in previous:
+            deltas = {name: (value if since <= 0 and in_range else 0.0)
+                      for name, value in values.items()}
+        else:
+            deltas = {}
+            for name, value in values.items():
+                old_value = previous[key][name]
+                deltas[name] = value - old_value if value >= old_value else value
+
+        previous[key] = values
+        if not in_range:
+            continue
+
+        peak = maxima.setdefault(key, {name: 0.0 for name in counter_columns})
+        for name, value in values.items():
+            peak[name] = max(peak[name], value)
+
+        aggregate = totals.setdefault(key, {name: 0.0 for name in counter_columns})
+        for name, delta in deltas.items():
+            aggregate[name] += delta
+
+        processed.append({
+            "id": snapshot_id,
+            "ts_epoch": ts_epoch,
             "instance": instance,
             "model": model,
-            "prompt_tokens": prompt_tokens,
-            "predicted_tokens": predicted_tokens,
-            "prompt_time_sec": round(prompt_time, 2),
-            "predict_time_sec": round(pred_time, 2),
-            "decodes": decodes or 0,
-            "prompt_tps": live.get("prompt_tps", 0),
-            "predicted_tps": live.get("predicted_tps", 0),
-            "requests_processing": live.get("processing", 0),
-            "requests_deferred": live.get("deferred", 0),
-            "last_seen": live.get("last_seen"),
+            "deltas": deltas,
+            "gauges": gauges,
         })
-    out.sort(key=lambda x: (x["instance"], x["model"]))
+
+    return {"rows": processed, "totals": totals, "maxima": maxima}
+
+
+def _summary_for_range(conn, since, until=None, fi=None, fm=None) -> list:
+    """Cumulative-counter deltas and latest gauges for each instance/model."""
+    data = _counter_deltas_for_range(conn, since, until, fi, fm)
+    latest = {}
+    for row in data["rows"]:
+        latest[(row["instance"], row["model"])] = row
+
+    out = []
+    for key, totals in data["totals"].items():
+        prompt_tokens = totals["prompt_tokens_total"]
+        predicted_tokens = totals["predicted_tokens_total"]
+        peak = data["maxima"][key]
+        if peak["prompt_tokens_total"] <= 0 and peak["predicted_tokens_total"] <= 0:
+            continue
+        live = latest.get(key, {})
+        gauges = live.get("gauges", {})
+        out.append({
+            "instance": key[0],
+            "model": key[1],
+            "prompt_tokens": int(round(prompt_tokens)),
+            "predicted_tokens": int(round(predicted_tokens)),
+            "prompt_time_sec": round(totals["prompt_seconds_total"], 2),
+            "predict_time_sec": round(totals["tokens_predicted_seconds_total"], 2),
+            "decodes": int(round(totals["n_decode_total"])),
+            "prompt_tps": round(gauges.get("prompt_tokens_seconds") or 0, 2),
+            "predicted_tps": round(gauges.get("predicted_tokens_seconds") or 0, 2),
+            "requests_processing": gauges.get("requests_processing") or 0,
+            "requests_deferred": gauges.get("requests_deferred") or 0,
+            "last_seen": live.get("ts_epoch"),
+        })
+    out.sort(key=lambda item: (item["instance"], item["model"]))
     return out
 
 
-def _series_for_range(conn, since, fi=None, fm=None, bucket_seconds=900, max_buckets=48) -> dict:
-    """Delta'd, reset-safe, time-bucketed activity series.
-
-    For each (instance, model) series, computes per-bucket token counts from
-    counter deltas (a negative delta = counter reset; attribute the new value).
-    Returns aligned arrays so the frontend can plot without re-bucketing.
-    """
-    fsql, fparams = _filter_clauses(fi, fm)
-    cur = conn.execute(f"""
-        SELECT ts_epoch, instance, model,
-               prompt_tokens_total, predicted_tokens_total
-        FROM snapshots
-        WHERE ts_epoch >= ?{fsql}
-        ORDER BY ts_epoch
-    """, [since] + fparams)
-    rows = cur.fetchall()
+def _series_for_range(conn, since, fi=None, fm=None, bucket_seconds=900, max_buckets=48):
+    """Build aligned token-activity buckets from the shared counter deltas."""
+    data = _counter_deltas_for_range(conn, since, fi=fi, fm=fm)
+    rows = sorted(data["rows"], key=lambda row: (row["ts_epoch"], row["id"]))
     if not rows:
         return {"start": int(since), "bucket_seconds": bucket_seconds,
                 "buckets": 0, "series": []}
 
-    first_ts = rows[0][0]
-    last_ts = rows[-1][0]
+    first_ts = rows[0]["ts_epoch"]
+    last_ts = rows[-1]["ts_epoch"]
     n_buckets = min(max_buckets, max(1, int((last_ts - first_ts) // bucket_seconds) + 1))
-
-    # series_key -> {tokens arrays, prev counters}
     series = {}
-    order = []
-    for ts_epoch, instance, model, ptot, ctot in rows:
-        key = (instance, model)
-        b = min(int((ts_epoch - first_ts) // bucket_seconds), n_buckets - 1)
-        s = series.get(key)
-        if s is None:
-            s = {
-                "instance": instance, "model": model,
-                "prompt_tokens": [0] * n_buckets,
-                "predicted_tokens": [0] * n_buckets,
-                "prev_pt": None, "prev_ct": None,
-            }
-            series[key] = s
-            order.append(key)
-            continue
-        if s["prev_pt"] is not None:
-            dp = ptot - s["prev_pt"]
-            if dp < 0:
-                dp = ptot  # counter reset (model swap) — take the new value
-            if dp > 0:
-                s["prompt_tokens"][b] += dp
-        if s["prev_ct"] is not None:
-            dc = ctot - s["prev_ct"]
-            if dc < 0:
-                dc = ctot
-            if dc > 0:
-                s["predicted_tokens"][b] += dc
-        s["prev_pt"] = ptot
-        s["prev_ct"] = ctot
 
-    # Totals per series (sum of buckets — equals deltas; excludes pre-first)
-    out_series = []
-    for key in order:
-        s = series[key]
-        out_series.append({
-            "instance": s["instance"],
-            "model": s["model"],
-            "prompt_tokens": s["prompt_tokens"],
-            "predicted_tokens": s["predicted_tokens"],
+    for row in rows:
+        key = (row["instance"], row["model"])
+        item = series.setdefault(key, {
+            "instance": key[0],
+            "model": key[1],
+            "prompt_tokens": [0] * n_buckets,
+            "predicted_tokens": [0] * n_buckets,
         })
+        bucket = min(int((row["ts_epoch"] - first_ts) // bucket_seconds), n_buckets - 1)
+        item["prompt_tokens"][bucket] += row["deltas"]["prompt_tokens_total"]
+        item["predicted_tokens"][bucket] += row["deltas"]["predicted_tokens_total"]
+
+    out_series = []
+    for key in sorted(series):
+        item = series[key]
+        item["prompt_tokens"] = [int(round(value)) for value in item["prompt_tokens"]]
+        item["predicted_tokens"] = [int(round(value)) for value in item["predicted_tokens"]]
+        out_series.append(item)
 
     return {
         "start": int(first_ts),
@@ -570,57 +573,24 @@ def _series_for_range(conn, since, fi=None, fm=None, bucket_seconds=900, max_buc
     }
 
 
-def _energy_payload(conn, since, range_key, rate, watts_map, fi=None, fm=None) -> dict:
-    """Energy calculation (refactored from v1 /api/energy — same math)."""
-    where = "ts_epoch >= ?"
-    params: list = [since]
-    if fi:
-        where += " AND instance = ?"
-        params.append(fi)
-    if fm:
-        where += " AND model = ?"
-        params.append(fm)
-
-    cur = conn.execute(f"""
-        SELECT s.instance, s.model,
-               MAX(s.prompt_seconds_total), MAX(s.tokens_predicted_seconds_total)
-        FROM snapshots s
-        WHERE {where}
-        GROUP BY s.instance, s.model
-        HAVING MAX(s.prompt_tokens_total) > 0 OR MAX(s.predicted_tokens_total) > 0
-        ORDER BY s.instance, s.model
-    """, params)
-    rows = cur.fetchall()
-
-    cur2 = conn.execute(f"""
-        SELECT s.instance, s.model,
-               MIN(s.prompt_seconds_total), MIN(s.tokens_predicted_seconds_total)
-        FROM snapshots s
-        WHERE {where}
-        GROUP BY s.instance, s.model
-        HAVING MAX(s.prompt_tokens_total) > 0 OR MAX(s.predicted_tokens_total) > 0
-        ORDER BY s.instance, s.model
-    """, params)
-    first_map = {(r[0], r[1]): (r[2], r[3]) for r in cur2.fetchall()}
-
+def _energy_payload(conn, since, range_key, rate, watts_map, fi=None, fm=None):
+    """Calculate energy from the same reset-safe timing deltas as the summary."""
+    data = _counter_deltas_for_range(conn, since, fi=fi, fm=fm)
     energy_items = []
     total_active_sec = 0.0
     total_kwh = 0.0
     total_cost = 0.0
 
-    for r in rows:
-        instance, model, max_prompt_sec, max_pred_sec = r
-        min_prompt_sec, min_pred_sec = first_map.get((instance, model), (0, 0))
-        delta_prompt = max(0, (max_prompt_sec or 0) - (min_prompt_sec or 0))
-        delta_pred = max(0, (max_pred_sec or 0) - (min_pred_sec or 0))
+    for (instance, model), totals in data["totals"].items():
+        peak = data["maxima"][(instance, model)]
+        if peak["prompt_tokens_total"] <= 0 and peak["predicted_tokens_total"] <= 0:
+            continue
+        delta_prompt = totals["prompt_seconds_total"]
+        delta_pred = totals["tokens_predicted_seconds_total"]
         active_sec = delta_prompt + delta_pred
         watts = watts_map.get(instance, watts_map.get("__default__", 0)) or 0
-        if watts > 0:
-            kwh = (active_sec * watts) / 3600000
-            cost = kwh * rate
-        else:
-            kwh = 0.0
-            cost = 0.0
+        kwh = (active_sec * watts) / 3600000 if watts > 0 else 0.0
+        cost = kwh * rate
         total_active_sec += active_sec
         total_kwh += kwh
         total_cost += cost
@@ -635,7 +605,7 @@ def _energy_payload(conn, since, range_key, rate, watts_map, fi=None, fm=None) -
             "cost_usd": round(cost, 4),
         })
 
-    energy_items.sort(key=lambda x: x["energy_kwh"], reverse=True)
+    energy_items.sort(key=lambda item: item["energy_kwh"], reverse=True)
     return {
         "range": range_key,
         "watts": watts_map,
@@ -647,7 +617,6 @@ def _energy_payload(conn, since, range_key, rate, watts_map, fi=None, fm=None) -
             "cost_usd": round(total_cost, 4),
         },
     }
-
 
 def _current_models(conn) -> list:
     cur = conn.execute("""
@@ -843,9 +812,10 @@ class APIHandler(BaseHTTPRequestHandler):
 def api_summary(conn, path: str) -> dict:
     """Totals per instance+model. Honors ?range= (default: all).
 
-    range=all uses v1 semantics (MAX counters since monitoring started) so
-    historic numbers stay comparable. Bounded ranges use max-minus-first
-    within the window (reset-safe).
+    All-time ranges count the first observed counter value from zero.
+    Bounded ranges use the preceding sample as baseline when available;
+    otherwise the first in-range sample establishes the baseline. Deltas
+    are computed sample by sample, with counter resets handled safely.
     """
     qs = _parse_qs(path)
     range_key = qs.get("range", "all")

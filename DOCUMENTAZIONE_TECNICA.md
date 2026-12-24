@@ -7,9 +7,9 @@
 - **Commit upstream di riferimento:** `2e5d52c9ffb07bb036185c4b274fd8c01846c41a`
 - **Ambiente:** UGREEN DXP480T Plus – Debian 12 / UGOS
 - **Data documentazione:** 24 dicembre 2026
-**Stato:** configurazione operativa, documentazione iniziale pre-modifiche
+- **Versione documentazione:** 1.1
+- **Stato:** configurazione operativa; correzioni statistiche e ottimizzazione SQL distribuite e verificate; documentazione aggiornata.
 
----
 
 ## 1. Scopo del progetto
 
@@ -173,28 +173,56 @@ Il collector mantiene in memoria:
 
 Queste informazioni non costituiscono uno storico persistente.
 
+
 ## 5. Metriche raccolte
 
-Le metriche sono acquisite dall'endpoint Prometheus di llama.cpp.
+Il collector interroga periodicamente l'endpoint `/metrics` di ciascuna istanza llama.cpp configurata, autenticandosi tramite API key Bearer.
 
-| Metrica | Significato |
+L'intervallo di raccolta è configurato a 15 secondi.
+
+Le metriche principali acquisite sono:
+
+| Metrica | Descrizione |
 |---|---|
-| `llamacpp:prompt_tokens_total` | Token di prompt elaborati cumulativamente |
-| `llamacpp:tokens_predicted_total` | Token generati cumulativamente |
-| `llamacpp:prompt_tokens_seconds` | Velocità di elaborazione prompt |
-| `llamacpp:predicted_tokens_seconds` | Velocità di generazione |
-| `llamacpp:prompt_seconds_total` | Tempo cumulativo di elaborazione prompt |
-| `llamacpp:tokens_predicted_seconds_total` | Tempo cumulativo di generazione |
-| `llamacpp:requests_processing` | Richieste attualmente in elaborazione |
-| `llamacpp:requests_deferred` | Richieste attualmente differite |
-| `llamacpp:n_decode_total` | Conteggio cumulativo dei cicli di decoding |
-| `llamacpp:n_busy_slots_per_decode` | Indicatore relativo agli slot occupati |
+| `prompt_tokens_total` | Numero cumulativo di token elaborati durante la fase di prompt |
+| `predicted_tokens_total` | Numero cumulativo di token generati |
+| `prompt_seconds_total` | Tempo cumulativo impiegato per l'elaborazione dei prompt |
+| `tokens_predicted_seconds_total` | Tempo cumulativo impiegato per la generazione dei token |
+| `n_decode_total` | Numero cumulativo di operazioni di decoding |
+| `prompt_tokens_seconds` | Velocità di elaborazione del prompt (token/s) |
+| `predicted_tokens_seconds` | Velocità di generazione (token/s) |
+| `requests_processing` | Richieste attualmente in elaborazione |
+| `requests_deferred` | Richieste in attesa di elaborazione |
 
-I valori vengono registrati ogni 15 secondi.
+### 5.1 Contatori cumulativi e calcolo dei delta
 
-**Nota importante:** le metriche cumulative non rappresentano necessariamente i valori della singola richiesta. Per ricavare le velocità medie storiche occorre calcolare il rapporto tra token elaborati e tempo impiegato, gestendo correttamente i reset dei contatori.
+Le metriche con suffisso `_total` sono contatori cumulativi: il loro valore cresce nel tempo e non rappresenta direttamente l'attività svolta nel singolo intervallo.
 
-La raccolta attuale non registra un identificativo univoco per ciascuna richiesta.
+Il collector calcola quindi le differenze tra campioni consecutivi per ricavare i valori effettivamente maturati nel periodo considerato.
+
+La logica gestisce anche:
+
+- **Reset dei contatori:** se il valore corrente è inferiore al precedente, il collector considera il valore corrente come incremento successivo al reset, evitando di perdere l'attività registrata dopo il riavvio o il reset dell'istanza.
+- **Intervalli temporali:** per calcolare le statistiche di un intervallo limitato, viene recuperato anche il campione immediatamente precedente all'inizio dell'intervallo. Questo consente di calcolare correttamente il primo delta incluso nel periodo.
+- **Primo campione disponibile:** se non esiste un campione precedente all'inizio dell'intervallo, il primo campione viene utilizzato come riferimento e non viene conteggiato come incremento del periodo.
+- **Confini tra intervalli:** il limite iniziale è incluso, mentre quello finale è escluso. In questo modo due intervalli consecutivi non conteggiano due volte lo stesso campione.
+
+La stessa logica di calcolo viene utilizzata dalle funzioni di riepilogo, serie temporali e statistiche energetiche, così da mantenere coerenti i risultati esposti dalle API.
+
+### 5.2 Metriche istantanee
+
+Le metriche non cumulative, come velocità di elaborazione e generazione e numero di richieste in elaborazione o in attesa, vengono trattate come valori istantanei.
+
+Per i riepiloghi di un intervallo viene utilizzato il campione più recente disponibile all'interno dell'intervallo, senza sommare valori che rappresentano stati momentanei.
+
+### 5.3 Limiti delle metriche disponibili
+
+Le metriche raccolte consentono di ricostruire l'attività aggregata delle istanze llama.cpp nel tempo.
+
+Non consentono invece di attribuire con certezza ogni token o intervallo temporale a una singola richiesta, in assenza di un identificativo univoco della richiesta esposto e persistito nei campioni.
+
+Di conseguenza, le statistiche sono aggregate per istanza e modello e non costituiscono una ricostruzione dettagliata delle singole sessioni di inferenza.
+
 
 ## 6. Database SQLite
 
@@ -395,21 +423,26 @@ L'installazione locale comprende personalizzazioni non presenti necessariamente 
 
 Queste differenze devono essere mantenute documentate durante ogni futura modifica.
 
+
 ## 12. Limiti attuali
 
 ### Statistiche storiche
 
-Il dashboard mostra i totali dei token, ma non offre ancora tutte le statistiche storiche di velocità desiderate.
+Il collector calcola le statistiche aggregate utilizzando i delta dei contatori cumulativi e le differenze dei tempi cumulativi.
 
-Le medie possono essere calcolate utilizzando i contatori cumulativi e i tempi cumulativi.
+La gestione dei reset dei contatori è implementata: quando un contatore riparte da un valore inferiore al precedente, il valore corrente viene considerato come incremento successivo al reset.
 
-È necessario gestire correttamente i reset dei contatori quando llama.cpp viene riavviato.
+Le statistiche possono essere calcolate su intervalli temporali differenti, utilizzando il campione precedente all'inizio dell'intervallo quando disponibile.
+
+Le medie di velocità di elaborazione del prompt e di generazione vengono ricavate dai token e dai tempi accumulati nel periodo considerato.
 
 ### Velocità massima
 
 La massima velocità osservata può essere calcolata sui campioni disponibili.
 
-La frequenza di 15 secondi non permette però di conoscere con precisione i picchi istantanei all'interno di ogni intervallo.
+La frequenza di raccolta di 15 secondi non permette però di conoscere con precisione i picchi istantanei che si verificano tra due campioni consecutivi.
+
+I valori massimi ricavati dai campioni rappresentano quindi le massime velocità osservate durante il monitoraggio, non necessariamente i picchi assoluti raggiunti dall'hardware.
 
 ### Statistiche per richiesta
 
@@ -417,11 +450,14 @@ Il database non contiene un identificativo univoco delle richieste.
 
 Non è quindi possibile ricostruire in modo affidabile la velocità e la durata di ogni singola richiesta utilizzando soltanto i campioni attuali.
 
+Per ottenere queste informazioni sarà necessario introdurre un sistema di raccolta basato su eventi o identificativi delle singole richieste.
+
 ### Uptime
 
 L'uptime del collector è calcolato in memoria e riparte a ogni riavvio del container.
 
-Non deve essere confuso con lo storico persistente del database.
+Non rappresenta quindi un valore persistente attraverso le ricreazioni o i riavvii del servizio.
+
 
 ## 13. Evoluzione prevista
 
