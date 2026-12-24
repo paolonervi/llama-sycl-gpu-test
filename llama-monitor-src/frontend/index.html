@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Llama.cpp Monitor</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="header-left">
+    <h1>llama.cpp <span class="accent">monitor</span></h1>
+    <div id="status-badge" class="badge badge-live" title="Collector status">● collecting</div>
+  </div>
+  <div class="header-right">
+    <div class="filter-group">
+      <select id="filter-instance" title="Filter by instance">
+        <option value="">All Instances</option>
+      </select>
+      <select id="filter-model" title="Filter by model">
+        <option value="">All Models</option>
+      </select>
+    </div>
+    <div class="time-range-picker">
+      <button class="range-btn" data-range="1h">1h</button>
+      <button class="range-btn" data-range="6h">6h</button>
+      <button class="range-btn active" data-range="24h">24h</button>
+      <button class="range-btn" data-range="7d">7d</button>
+      <button class="range-btn" data-range="30d">30d</button>
+      <button class="range-btn" data-range="all">All</button>
+    </div>
+    <div id="last-update" class="meta-text">—</div>
+    <button id="settings-btn" class="settings-btn" title="Settings">⚙</button>
+  </div>
+</header>
+
+<!-- Settings Modal -->
+<div id="settings-modal" class="modal-overlay">
+  <div class="modal-content">
+    <div class="modal-header">
+      <h2>Settings</h2>
+      <button id="settings-close" class="modal-close" title="Close">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="setting-group">
+        <label class="setting-label">Theme</label>
+        <select id="theme-select">
+          <option value="gruvbox">Gruvbox</option>
+          <option value="synthwave">Synthwave</option>
+          <option value="flashbang">Flashbang</option>
+          <option value="doom">DOOM</option>
+        </select>
+      </div>
+      <div class="setting-group">
+        <label class="setting-label">Electricity Rate ($/kWh)</label>
+        <input type="number" id="setting-rate" min="0" step="0.001" value="0.12" placeholder="e.g. 0.12">
+        <p class="setting-hint">Your electricity cost per kilowatt-hour</p>
+      </div>
+      <div class="setting-group">
+        <label class="setting-label">GPU Wattage per Instance</label>
+        <div id="watts-inputs" class="watts-inputs"></div>
+        <p class="setting-hint">Estimated power draw of each GPU in watts</p>
+      </div>
+      <div class="setting-group">
+        <label class="setting-label">Data Portability</label>
+        <div class="export-import-row">
+          <button id="btn-export" class="btn-export" title="Export all data and settings as JSON">⬇ Export</button>
+          <button id="btn-import" class="btn-import" title="Import data from a previously exported JSON file">⬆ Import</button>
+          <input type="file" id="import-file" accept=".json" style="display:none">
+        </div>
+        <div id="import-status" class="import-status"></div>
+        <p class="setting-hint">Export your metrics and settings, then import them on another instance</p>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button id="settings-save" class="btn-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<main>
+  <!-- Live KPI row -->
+  <section class="stats-row" id="totals-row">
+    <div class="stat-card">
+      <div class="stat-label">Prompt Tokens</div>
+      <div class="stat-value accent-green" id="total-prompt">—</div>
+      <div class="stat-sub"><span id="range-label">last 24h</span><span id="delta-prompt" class="delta"></span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Generated Tokens</div>
+      <div class="stat-value accent-blue" id="total-predicted">—</div>
+      <div class="stat-sub"><span id="range-label-2">last 24h</span><span id="delta-predicted" class="delta"></span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Total Tokens</div>
+      <div class="stat-value accent-yellow" id="total-all">—</div>
+      <div class="stat-sub">prompt + generated</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Live Throughput</div>
+      <div class="stat-value accent-aqua" id="live-throughput">—</div>
+      <div class="stat-sub" id="live-throughput-sub">tokens/sec (generated)</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Est. Energy Cost</div>
+      <div class="stat-value accent-orange" id="energy-cost">—</div>
+      <div class="stat-sub" id="energy-cost-sub">$0.00/kWh</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Active Processing</div>
+      <div class="stat-value accent-purple" id="active-requests">0</div>
+      <div class="stat-sub" id="deferred-sub">0 deferred</div>
+    </div>
+  </section>
+
+  <!-- Instance Live Status -->
+  <section class="card" id="current-state">
+    <h2 class="card-title">Instances</h2>
+    <div id="instance-grid" class="instance-grid"></div>
+  </section>
+
+  <!-- Activity chart -->
+  <section class="card">
+    <h2 class="card-title">
+      Activity
+      <span class="card-title-sub" id="activity-sub">tokens per bucket · stacked prompt / generated</span>
+    </h2>
+    <div id="activity-chart" class="activity-chart"></div>
+    <div id="activity-legend" class="activity-legend"></div>
+  </section>
+
+  <!-- Energy + Distribution row -->
+  <section class="two-col">
+    <div class="card" id="energy-section">
+      <h2 class="card-title">Energy Usage</h2>
+      <div class="energy-summary">
+        <div class="energy-stat">
+          <div class="stat-label">Active Time</div>
+          <div class="stat-value-sm accent-orange" id="energy-active">—</div>
+        </div>
+        <div class="energy-stat">
+          <div class="stat-label">Energy</div>
+          <div class="stat-value-sm accent-red" id="energy-kwh">—</div>
+        </div>
+      </div>
+      <div class="energy-breakdown" id="energy-breakdown"></div>
+    </div>
+    <div class="card" id="dist-section">
+      <h2 class="card-title">Token Distribution</h2>
+      <div id="dist-chart" class="dist-chart"></div>
+    </div>
+  </section>
+
+  <!-- Cost Comparison -->
+  <section class="card" id="cost-comparison">
+    <h2 class="card-title">Cost Comparison <span class="card-title-sub">vs OpenRouter pricing</span></h2>
+    <div class="cost-comparison-controls">
+      <div class="cost-input-row">
+        <input type="text" id="cost-search" class="cost-search-input" placeholder="Search OpenRouter models…" autocomplete="off">
+        <div id="cost-dropdown" class="cost-dropdown"></div>
+      </div>
+      <div class="cost-result" id="cost-result">
+        <div class="cost-placeholder">Select a model to see estimated cost for this time range</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Per-Model Breakdown -->
+  <section class="card">
+    <h2 class="card-title">Usage by Model <span class="card-title-sub">click a column to sort</span></h2>
+    <div class="model-table-wrap">
+      <table class="model-table" id="model-table">
+        <thead>
+          <tr>
+            <th data-sort="instance">Instance</th>
+            <th data-sort="model">Model</th>
+            <th class="num" data-sort="prompt">Prompt Tokens</th>
+            <th class="num" data-sort="predicted">Generated Tokens</th>
+            <th class="num" data-sort="total">Total</th>
+            <th class="num" data-sort="predicted_tps">Live Gen t/s</th>
+            <th class="num" data-sort="prompt_tps">Live Prompt t/s</th>
+            <th class="num" data-sort="prompt_time">Prompt Time</th>
+            <th class="num" data-sort="predict_time">Gen Time</th>
+            <th class="num" data-sort="decodes">Decodes</th>
+            <th data-sort="active">Status</th>
+          </tr>
+        </thead>
+        <tbody id="model-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="footer-left">Data from <span id="instance-count">0</span> instances · SQLite backend</span>
+  <span id="footer-right">v2 · refreshes every ~15s</span>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

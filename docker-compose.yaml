@@ -1,0 +1,55 @@
+services:
+  llama-sycl-gpu:
+    image: ghcr.io/ggml-org/llama.cpp:server-intel
+    platform: linux/amd64
+    container_name: llama-sycl-gpu-test
+    devices:
+      - /dev/dri/card0:/dev/dri/card0
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    group_add:
+      - "44"
+      - "105"
+    volumes:
+      - /volume1/docker/AI_Models/GGUF/Qwen4-35B-A3B-UD-Q4_K_M:/models:ro
+      - /volume1/docker/llama-sycl-gpu-test/secrets/llama-api-keys.txt:/run/secrets/llama-api-keys.txt:ro
+    ports:
+      - "8091:8080"
+    command:
+      - "--model"
+      - "/models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+      - "--ctx-size"
+      - "200000"
+      - "--parallel"
+      - "1"
+      - "--n-gpu-layers"
+      - "30"
+      - "--metrics"
+      - "--api-key-file"
+      - "/run/secrets/llama-api-keys.txt"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+    restart: "no"
+
+  collector:
+    build:
+      context: ./llama-monitor-src
+      dockerfile: Dockerfile
+    container_name: llama-collector
+    env_file:
+      - ./llama-monitor-src/.env
+    depends_on:
+      llama-sycl-gpu:
+        condition: service_healthy
+    ports:
+      - "7788:7788"
+    volumes:
+      - llama-monitor-data:/data
+      - /volume1/docker/llama-sycl-gpu-test/secrets/collector-api-key.txt:/run/secrets/collector-api-key.txt:ro
+      - /volume1/docker/llama-sycl-gpu-test/secrets/dashboard-password.txt:/run/secrets/dashboard-password.txt:ro
+    restart: unless-stopped
+
+volumes:
+  llama-monitor-data:
+    name: llama-monitor-data

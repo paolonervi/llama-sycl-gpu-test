@@ -1,0 +1,25 @@
+# Secrets e credenziali
+/secrets/
+**/.env
+
+# Configurazioni locali
+/llama-monitor-src/.hermes/
+
+# Backup
+/backups/
+/llama-monitor-src.backup-*/
+/docker-compose.yaml.backup-*
+
+# Database e dati runtime
+*.db
+*.db-wal
+*.db-shm
+/llama-monitor-src/data/
+
+# Python
+**/__pycache__/
+*.py[cod]
+
+# File temporanei
+.DS_Store
+Thumbs.db
